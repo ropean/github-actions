@@ -19,6 +19,12 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 - The compose file's `image:` lines are set to `ghcr.io/<owner>/<repo>:<commit>`, so a plain `docker compose up` on the server means this deploy
 - After a successful deploy, this project's older images are removed (`docker rmi`; images still in use are kept)
 
+### ✅ Says Why it Failed
+
+- The image is pulled before anything changes: one that is gone (deleted, never pushed, no access) fails the deploy with that reason
+- The reason (an image that cannot be pulled, an env file refused, not healthy in time) is sent with the lease (`DELETE /leases/{id}?result=failed&reason=...`), and the hub shows it on the deploy
+- An artifact past its retention days: the hub checks before it starts the deploy and fails it with that reason; a run that fails before the server is reached is named by its failed step
+
 ### ✅ Healthy or Failed
 
 - Waits until every compose container is healthy (or running, without a health check), checking every 2 seconds, then prints `docker compose ps`; on timeout it prints the logs and fails
@@ -86,7 +92,7 @@ jobs:
     secrets: inherit
 ```
 
-An artifact that has expired fails the deploy with a clear message: build again.
+Name the artifact in the project's GitHub settings on the hub (Artifact): the hub then gives you this file, checks the artifact is still there before each deploy, and fails it with the reason when it has expired: build again. The artifact is fetched with `gh run download` (the run's own token, `actions: read`), which does what `actions/download-artifact` with `run-id` does without another action to pin.
 
 ## Inputs
 

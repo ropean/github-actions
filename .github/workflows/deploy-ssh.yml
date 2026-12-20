@@ -175,6 +175,9 @@ jobs:
             umask 077
             IMAGE=$(printf '%s' "$IMAGE" | tr 'A-Z' 'a-z')
             log() { echo "[deploy] $*"; }
+            # A failure says why, here and on the hub (the reason sent with the lease).
+            REASON=""
+            fail() { REASON="$*"; log "$*"; exit 1; }
             [ -n "$DEPLOY_PATH" ] || { log "SSH_DEPLOY_PATH is not set (Project Hub syncs it)"; exit 1; }
             cd "$DEPLOY_PATH"
             tmp=$(mktemp -d "${TMPDIR:-/tmp}/deploy.XXXXXX")
@@ -188,7 +191,9 @@ jobs:
               [ -z "$RENEW" ] || kill "$RENEW" 2>/dev/null || true
               if [ -n "$LEASE" ]; then
                 result=success; [ "$rc" -eq 0 ] || result=failed
-                hub -o /dev/null -X DELETE "$HUB_URL/leases/$LEASE?result=$result" \
+                set -- --data-urlencode "result=$result"
+                [ -z "$REASON" ] || set -- "$@" --data-urlencode "reason=$REASON"
+                hub -o /dev/null -X DELETE -G "$@" "$HUB_URL/leases/$LEASE" \
                   && log "Place given back ($result)" \
                   || log "Could not give the place back: it expires by itself"
               fi
@@ -243,16 +248,20 @@ jobs:
             # put in place only when every one arrived; values never printed.
             if [ -z "$LOCKED" ]; then
               code=$(hub -o "$tmp/env.json" -w '%{http_code}' "$HUB_URL/env" || true)
-              [ "$code" = 200 ] || { log "Listing the env files failed ($code): $(cat "$tmp/env.json")"; exit 1; }
+              [ "$code" = 200 ] || fail "Listing the env files failed ($code)"
               files=$(grep -o '"name":"[^"]*","path":"[^"]*"' "$tmp/env.json" \
                 | sed 's/"name":"\([^"]*\)","path":"\([^"]*\)"/\1 \2/' || true)
               echo "$files" | while read -r name path; do
                 [ -n "$name" ] || continue
                 code=$(hub -o "$tmp/env-$name" -w '%{http_code}' "$HUB_URL/env/$name?format=dotenv" || true)
                 if [ "$code" != 200 ]; then
-                  log "The env file $name was refused ($code): $(cat "$tmp/env-$name")"; exit 1
+                  log "The env file $name was refused ($code): $(cat "$tmp/env-$name")"
+                  echo "$name $code" > "$tmp/refused"; exit 1
                 fi
-              done
+              done || {
+                read -r name code < "$tmp/refused"
+                fail "The env file $name was refused ($code): the old files are kept"
+              }
               echo "$files" | while read -r name path; do
                 [ -n "$name" ] || continue
                 mkdir -p "$(dirname "$path")"
@@ -267,6 +276,8 @@ jobs:
             # plain `docker compose ...` on the server always means this deploy.
             if [ -n "$IMAGE" ]; then
               [ -z "$GHCR_PAT" ] || echo "$GHCR_PAT" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+              docker pull -q "$IMAGE:$IMAGE_TAG" >/dev/null \
+                || fail "The image $IMAGE:$IMAGE_TAG cannot be pulled (deleted, never pushed, or no access: GHCR_PAT)"
               if [ -f "$COMPOSE_FILE" ]; then
                 sed -i "s|^\( *image:\).*|\1 $IMAGE:$IMAGE_TAG|" "$COMPOSE_FILE"
                 grep -q "image: $IMAGE:$IMAGE_TAG" "$COMPOSE_FILE"
@@ -274,7 +285,7 @@ jobs:
             fi
 
             # 4. Deploy, then wait until every container is healthy (every 2 s).
-            sh -c "$DEPLOY_COMMAND"
+            sh -c "$DEPLOY_COMMAND" || fail "The deploy command failed"
             if [ "$HEALTH" = compose ]; then
               tries=$(( HEALTH_TIMEOUT / 2 ))
               i=0
@@ -287,7 +298,8 @@ jobs:
                 [ "$bad" -eq 0 ] && break
                 i=$((i + 1))
                 if [ "$i" -ge "$tries" ]; then
-                  log "Not healthy after ${HEALTH_TIMEOUT}s"; docker compose ps; docker compose logs --tail 100; exit 1
+                  docker compose ps; docker compose logs --tail 100
+                  fail "Not healthy after ${HEALTH_TIMEOUT}s"
                 fi
                 sleep 2
               done
