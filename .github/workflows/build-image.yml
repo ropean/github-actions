@@ -1,0 +1,144 @@
+name: Build image
+
+# Reusable: build a Docker image, scan it (trivy), push it to GHCR tagged
+# with its commit only. Documentation: build-image.yml.md
+#
+# Every action, tool and image is pinned (SHA, version or digest). Nothing
+# private (hosts, paths) belongs in this public file: the caller's secrets
+# and variables hold it.
+
+on:
+  workflow_call:
+    inputs:
+      sha:
+        description: 'Commit to build (empty: the commit that started the run)'
+        required: false
+        type: string
+        default: ''
+      dockerfile:
+        description: 'The Dockerfile, relative to the repository root'
+        required: false
+        type: string
+        default: deploy/docker/Dockerfile
+      context:
+        description: 'The build context'
+        required: false
+        type: string
+        default: .
+      timeout_minutes:
+        description: 'How long the build may take'
+        required: false
+        type: number
+        default: 30
+    outputs:
+      image:
+        description: 'The image without its tag (ghcr.io/<owner>/<repo>, lowercase)'
+        value: ${{ jobs.build.outputs.image }}
+      tag:
+        description: 'The image''s tag (the full commit hash)'
+        value: ${{ jobs.build.outputs.tag }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha || github.sha }}
+
+      # GHCR image names must be lowercase; the tag is the commit built.
+      - name: Resolve image name and tag
+        id: meta
+        run: |
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "tag=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A BuildKit builder that can keep layers in the Actions cache (type=gha).
+      - name: Set up the builder
+        run: docker buildx create --use --name builder --driver docker-container
+
+      # Built into the runner's Docker first: scanned, and pushed only if clean.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          load: true
+          push: false
+          # Only the commit's tag: no :latest, so an image always names its commit.
+          tags: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          cache-from: type=gha,scope=image
+          cache-to: type=gha,scope=image,mode=max
+
+      # Trivy's vulnerability database, kept in this repository's Actions
+      # cache for the day: the first run of a day downloads it, the others
+      # reuse it (at most a day old). Built as a tiny image whose only layer
+      # is the database, cached like the image's layers (scope per day).
+      - name: Write the database step
+        env:
+          TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-db"
+          cat > "$RUNNER_TEMP/trivy-db/Dockerfile" <<EOF
+          FROM $TRIVY_IMAGE AS db
+          ARG DAY
+          RUN echo "\$DAY" && trivy image --download-db-only --no-progress --cache-dir /cache
+          FROM scratch
+          COPY --from=db /cache /
+          EOF
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/trivy-db
+          build-args: DAY=${{ steps.meta.outputs.day }}
+          outputs: type=local,dest=${{ runner.temp }}/trivy-cache
+          cache-from: type=gha,scope=trivy-db-${{ steps.meta.outputs.day }}
+          cache-to: type=gha,scope=trivy-db-${{ steps.meta.outputs.day }},mode=max
+
+      # HIGH and CRITICAL vulnerabilities that already have a fix stop the
+      # build (unfixed ones upstream do not). The report is this step's log.
+      - name: Scan the image (trivy)
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$RUNNER_TEMP/trivy-cache:/cache" \
+            "$TRIVY_IMAGE" image --cache-dir /cache --skip-db-update \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress \
+            "$IMAGE"
+
+      - name: Push the image
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+        run: docker push "$IMAGE"
+
+      - name: Summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## Build $STATUS"
+            echo
+            echo "| Item | Details |"
+            echo "|------|---------|"
+            echo "| **Image** | \`$IMAGE\` |"
+            echo "| **Time** | $(date -u +'%Y-%m-%d %H:%M:%S UTC') |"
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -48,6 +48,20 @@ jobs:
 
 For detailed documentation, see [update-scoop.yml.md](update-scoop.yml.md).
 
+### Build Image
+
+**File:** `.github/workflows/build-image.yml`  
+**Documentation:** [build-image.yml.md](build-image.yml.md)
+
+Builds a project's Docker image, scans it with Trivy and pushes it to GitHub Container Registry, tagged with the commit. The build half of a deploy through Project Hub.
+
+### Deploy via SSH
+
+**File:** `.github/workflows/deploy-ssh.yml`  
+**Documentation:** [deploy-ssh.yml.md](deploy-ssh.yml.md)
+
+Deploys a built image (or a build run's artifact) to a server over SSH: takes a place in the hub's queue, pulls the env files, runs the deploy, waits until healthy and removes older images. Started by Project Hub.
+
 ## License
 
 This project is provided as-is. Please ensure your applications and repositories comply with their respective licenses.
