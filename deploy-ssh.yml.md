@@ -37,6 +37,8 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 
 ### Docker (what Project Hub gives you)
 
+> The files Project Hub generates for a project are the reference: download them from the project's deploy API (`GET <deploy URL>/workflows/build?format=yaml` and `/workflows/deploy?format=yaml`, its overview's `setup` says the steps) or copy them from the project's GitHub card. The example below follows them; where they differ, the hub's file wins.
+
 `.github/workflows/deploy.yml` in the project:
 
 ```yaml
