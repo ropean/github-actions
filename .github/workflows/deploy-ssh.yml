@@ -115,22 +115,29 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           port: ${{ secrets.SSH_PORT || 22 }}
           source: ${{ inputs.files }}
-          target: ${{ vars.SSH_DEPLOY_PATH }}
+          # This run's own folder: put in place on the server once it holds a place.
+          target: ${{ vars.SSH_DEPLOY_PATH }}/.incoming/${{ github.run_id }}-${{ github.run_attempt }}
           strip_components: ${{ inputs.strip_components }}
 
-      # A non-Docker project: the build run's artifact (it fails clearly when
-      # the artifact has expired).
+      # A non-Docker project: the build run's artifact, through the REST API
+      # (GITHUB_API_URL: Project Hub's simulation points it at its fake), so
+      # it fails clearly when the artifact has expired.
       - name: Download the artifact
         if: inputs.artifact_name != ''
         env:
-          GH_TOKEN: ${{ github.token }}
+          TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.build_run_id }}
           NAME: ${{ inputs.artifact_name }}
         run: |
-          if ! gh run download "$RUN_ID" -n "$NAME" -D artifact -R "$GITHUB_REPOSITORY"; then
+          api() { curl -fsSL -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.github+json' "$@"; }
+          url=$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            | jq -r --arg n "$NAME" '[.artifacts[] | select(.name == $n and (.expired | not))][0].archive_download_url // empty')
+          if [ -z "$url" ]; then
             echo "::error::The artifact $NAME of run $RUN_ID cannot be downloaded (expired, or not there)"
             exit 1
           fi
+          api -o artifact.zip "$url"
+          mkdir -p artifact && unzip -q artifact.zip -d artifact && rm artifact.zip
 
       - name: Copy the artifact to the server
         if: inputs.artifact_name != ''
@@ -141,13 +148,15 @@ jobs:
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           port: ${{ secrets.SSH_PORT || 22 }}
           source: artifact/*
-          target: ${{ vars.SSH_DEPLOY_PATH }}
+          # This run's own folder: put in place on the server once it holds a place.
+          target: ${{ vars.SSH_DEPLOY_PATH }}/.incoming/${{ github.run_id }}-${{ github.run_attempt }}
           strip_components: 1
 
       - name: Deploy on the server
         uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
         env:
-          IMAGE: ${{ inputs.image_tag != '' && format('ghcr.io/{0}', github.repository) || '' }}
+          IMAGE: ${{ inputs.image_tag != '' && format('{0}/{1}', vars.IMAGE_REGISTRY || 'ghcr.io', github.repository) || '' }}
+          REGISTRY: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}
           IMAGE_TAG: ${{ inputs.image_tag }}
           GHCR_USER: ${{ github.repository_owner }}
           GHCR_PAT: ${{ secrets.GHCR_PAT }}
@@ -158,6 +167,7 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           COMPOSE_FILE: ${{ inputs.compose_file }}
           DEPLOY_COMMAND: ${{ inputs.command }}
+          INCOMING: .incoming/${{ github.run_id }}-${{ github.run_attempt }}
           HEALTH: ${{ inputs.health }}
           HEALTH_TIMEOUT: ${{ inputs.health_timeout_seconds }}
           QUEUE_TIMEOUT: ${{ inputs.queue_timeout_seconds }}
@@ -169,7 +179,7 @@ jobs:
           # drone-ssh, the binary the action downloads; pinned like everything else.
           version: 1.8.2
           command_timeout: ${{ inputs.command_timeout }}
-          envs: IMAGE,IMAGE_TAG,GHCR_USER,GHCR_PAT,DEPLOY_PATH,HUB_URL,HUB_KEY,HUB_DEPLOYMENT,RUN_ID,COMPOSE_FILE,DEPLOY_COMMAND,HEALTH,HEALTH_TIMEOUT,QUEUE_TIMEOUT
+          envs: INCOMING,IMAGE,REGISTRY,IMAGE_TAG,GHCR_USER,GHCR_PAT,DEPLOY_PATH,HUB_URL,HUB_KEY,HUB_DEPLOYMENT,RUN_ID,COMPOSE_FILE,DEPLOY_COMMAND,HEALTH,HEALTH_TIMEOUT,QUEUE_TIMEOUT
           script: |
             set -eu
             umask 077
@@ -204,7 +214,8 @@ jobs:
                   docker rmi "$ref" >/dev/null 2>&1 && log "Removed $ref" || log "Kept $ref (in use)"
                 done
               fi
-              rm -rf "$tmp"
+              rm -rf "$tmp" "$INCOMING"
+              rmdir .incoming 2>/dev/null || true
               exit "$rc"
             }
             trap finish EXIT
@@ -244,6 +255,15 @@ jobs:
               RENEW=$!
             fi
 
+            # The files this run copied (the compose file, the artifact) go into
+            # place only now: a deploy still running is never changed under it.
+            if [ -d "$INCOMING" ]; then
+              cp -a "$INCOMING/." . || fail "Putting the copied files in place failed"
+              log "Copied files put in place"
+            fi
+            # What a run stopped midway left behind (older than a day).
+            find .incoming -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+
             # 2. The env files: each written to a temporary file first, all
             # put in place only when every one arrived; values never printed.
             if [ -z "$LOCKED" ]; then
@@ -275,7 +295,7 @@ jobs:
             # 3. The image: this commit's, pinned in the compose file, so a
             # plain `docker compose ...` on the server always means this deploy.
             if [ -n "$IMAGE" ]; then
-              [ -z "$GHCR_PAT" ] || echo "$GHCR_PAT" | docker login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null
+              [ -z "$GHCR_PAT" ] || echo "$GHCR_PAT" | docker login "$REGISTRY" -u "$GHCR_USER" --password-stdin >/dev/null
               docker pull -q "$IMAGE:$IMAGE_TAG" >/dev/null \
                 || fail "The image $IMAGE:$IMAGE_TAG cannot be pulled (deleted, never pushed, or no access: GHCR_PAT)"
               if [ -f "$COMPOSE_FILE" ]; then
@@ -311,7 +331,7 @@ jobs:
         if: always()
         env:
           STATUS: ${{ job.status }}
-          WHAT: ${{ inputs.image_tag != '' && format('ghcr.io/{0}:{1}', github.repository, inputs.image_tag) || format('artifact {0} of run {1}', inputs.artifact_name, inputs.build_run_id) }}
+          WHAT: ${{ inputs.image_tag != '' && format('{0}/{1}:{2}', vars.IMAGE_REGISTRY || 'ghcr.io', github.repository, inputs.image_tag) || format('artifact {0} of run {1}', inputs.artifact_name, inputs.build_run_id) }}
           NUMBER: ${{ inputs.hub_deployment }}
         run: |
           {

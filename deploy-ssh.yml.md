@@ -8,6 +8,7 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 
 - The first step on the server takes a place from the hub (a lease, `POST /leases`), renewed every 30 seconds, given back with the result at the end
 - When the hub cannot be reached, a local lock (`flock`) lets one deploy run at a time, and the log says so
+- The files copied (the compose file, the artifact) land in the run's own folder (`.incoming/<run>` under the deploy path) and are put in place only once the place is held: a deploy still running is never changed under it
 
 ### ✅ Env Files from the Hub
 

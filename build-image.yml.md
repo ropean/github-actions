@@ -8,6 +8,7 @@ A reusable workflow that builds a project's Docker image, scans it with Trivy an
 
 - Tagged with the full commit hash, never `latest`: a deploy names exactly what it runs
 - `sha` builds any commit (the hub's "Build" button sends it); empty builds the run's own commit
+- The registry is `ghcr.io`, or the one the variable `IMAGE_REGISTRY` names (deploy-ssh.yml reads it too): Project Hub's local simulation (`pnpm test:sim`) uses its own
 
 ### ✅ Scanned before Pushed
 
