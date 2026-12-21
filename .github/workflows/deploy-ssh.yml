@@ -1,0 +1,345 @@
+name: Deploy via SSH
+
+# Reusable: deploy what was built (an image tag, or a build run's artifact)
+# to a server over SSH. Started by the caller's workflow_dispatch, which
+# Project Hub sends when the server has a free place. Documentation:
+# deploy-ssh.yml.md
+#
+# On the server: take a place from the hub (a lease, renewed in the
+# background; a local lock when the hub cannot be reached), pull the env
+# files, run the deploy command, wait until healthy, give the place back,
+# then remove this project's older images.
+#
+# Every action, tool and image is pinned. Nothing private (hosts, paths)
+# belongs in this public file: the environment's secrets and variables,
+# which Project Hub keeps, hold it.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'The GitHub environment holding the secrets and variables'
+        required: false
+        type: string
+        default: US-West
+      image_tag:
+        description: 'The image tag to deploy (the commit); empty with an artifact'
+        required: false
+        type: string
+        default: ''
+      ref:
+        description: 'The commit the files to copy come from (empty: image_tag, else the run''s commit)'
+        required: false
+        type: string
+        default: ''
+      build_run_id:
+        description: 'The build run whose artifact is deployed (non-Docker projects)'
+        required: false
+        type: string
+        default: ''
+      artifact_name:
+        description: 'The artifact of build_run_id to copy to the server'
+        required: false
+        type: string
+        default: ''
+      hub_deployment:
+        description: 'The hub''s deploy number (its place in the queue); empty: take a free place'
+        required: false
+        type: string
+        default: ''
+      files:
+        description: 'Files of the repository to copy to the deploy path (comma separated)'
+        required: false
+        type: string
+        default: deploy/docker/docker-compose.yml
+      strip_components:
+        description: 'Leading folders removed from the copied files'' paths'
+        required: false
+        type: number
+        default: 2
+      compose_file:
+        description: 'The compose file on the server whose image: lines get the tag'
+        required: false
+        type: string
+        default: docker-compose.yml
+      command:
+        description: 'The deploy command, run in the deploy path'
+        required: false
+        type: string
+        default: docker compose pull && docker compose up -d --remove-orphans
+      health:
+        description: 'compose: wait until every compose container is healthy; none: do not wait'
+        required: false
+        type: string
+        default: compose
+      health_timeout_seconds:
+        description: 'How long to wait for healthy'
+        required: false
+        type: number
+        default: 120
+      queue_timeout_seconds:
+        description: 'How long to wait for a free place without hub_deployment'
+        required: false
+        type: number
+        default: 600
+      command_timeout:
+        description: 'How long the whole server script may run'
+        required: false
+        type: string
+        default: 15m
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: ${{ inputs.environment }}
+    steps:
+      # Only the files to copy (sparse), from the commit deployed.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.files != ''
+        with:
+          ref: ${{ inputs.ref || inputs.image_tag || github.sha }}
+          sparse-checkout: ${{ inputs.files }}
+          sparse-checkout-cone-mode: false
+
+      - name: Copy the files to the server
+        if: inputs.files != ''
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          source: ${{ inputs.files }}
+          # This run's own folder: put in place on the server once it holds a place.
+          target: ${{ vars.SSH_DEPLOY_PATH }}/.incoming/${{ github.run_id }}-${{ github.run_attempt }}
+          strip_components: ${{ inputs.strip_components }}
+
+      # A non-Docker project: the build run's artifact, through the REST API
+      # (GITHUB_API_URL: Project Hub's simulation points it at its fake), so
+      # it fails clearly when the artifact has expired.
+      - name: Download the artifact
+        if: inputs.artifact_name != ''
+        env:
+          TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.build_run_id }}
+          NAME: ${{ inputs.artifact_name }}
+        run: |
+          api() { curl -fsSL -H "Authorization: Bearer $TOKEN" -H 'Accept: application/vnd.github+json' "$@"; }
+          url=$(api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" \
+            | jq -r --arg n "$NAME" '[.artifacts[] | select(.name == $n and (.expired | not))][0].archive_download_url // empty')
+          if [ -z "$url" ]; then
+            echo "::error::The artifact $NAME of run $RUN_ID cannot be downloaded (expired, or not there)"
+            exit 1
+          fi
+          api -o artifact.zip "$url"
+          mkdir -p artifact && unzip -q artifact.zip -d artifact && rm artifact.zip
+
+      - name: Copy the artifact to the server
+        if: inputs.artifact_name != ''
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1.0.0
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          source: artifact/*
+          # This run's own folder: put in place on the server once it holds a place.
+          target: ${{ vars.SSH_DEPLOY_PATH }}/.incoming/${{ github.run_id }}-${{ github.run_attempt }}
+          strip_components: 1
+
+      - name: Deploy on the server
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        env:
+          IMAGE: ${{ inputs.image_tag != '' && format('{0}/{1}', vars.IMAGE_REGISTRY || 'ghcr.io', github.repository) || '' }}
+          REGISTRY: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}
+          IMAGE_TAG: ${{ inputs.image_tag }}
+          GHCR_USER: ${{ github.repository_owner }}
+          GHCR_PAT: ${{ secrets.GHCR_PAT }}
+          DEPLOY_PATH: ${{ vars.SSH_DEPLOY_PATH }}
+          HUB_URL: ${{ vars.HUB_DEPLOY_URL }}
+          HUB_KEY: ${{ secrets.HUB_DEPLOY_KEY }}
+          HUB_DEPLOYMENT: ${{ inputs.hub_deployment }}
+          RUN_ID: ${{ github.run_id }}
+          COMPOSE_FILE: ${{ inputs.compose_file }}
+          DEPLOY_COMMAND: ${{ inputs.command }}
+          INCOMING: .incoming/${{ github.run_id }}-${{ github.run_attempt }}
+          HEALTH: ${{ inputs.health }}
+          HEALTH_TIMEOUT: ${{ inputs.health_timeout_seconds }}
+          QUEUE_TIMEOUT: ${{ inputs.queue_timeout_seconds }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          # drone-ssh, the binary the action downloads; pinned like everything else.
+          version: 1.8.2
+          command_timeout: ${{ inputs.command_timeout }}
+          envs: INCOMING,IMAGE,REGISTRY,IMAGE_TAG,GHCR_USER,GHCR_PAT,DEPLOY_PATH,HUB_URL,HUB_KEY,HUB_DEPLOYMENT,RUN_ID,COMPOSE_FILE,DEPLOY_COMMAND,HEALTH,HEALTH_TIMEOUT,QUEUE_TIMEOUT
+          script: |
+            set -eu
+            umask 077
+            IMAGE=$(printf '%s' "$IMAGE" | tr 'A-Z' 'a-z')
+            log() { echo "[deploy] $*"; }
+            # A failure says why, here and on the hub (the reason sent with the lease).
+            REASON=""
+            fail() { REASON="$*"; log "$*"; exit 1; }
+            [ -n "$DEPLOY_PATH" ] || { log "SSH_DEPLOY_PATH is not set (Project Hub syncs it)"; exit 1; }
+            cd "$DEPLOY_PATH"
+            tmp=$(mktemp -d "${TMPDIR:-/tmp}/deploy.XXXXXX")
+            hub() { curl -sS --max-time 20 -H "Authorization: Bearer $HUB_KEY" -H "X-GitHub-Run-Id: $RUN_ID" "$@"; }
+
+            # Give the place back (the result is the script's), then remove
+            # this project's older images: only once the place is free.
+            LEASE=""; RENEW=""; LOCKED=""
+            finish() {
+              rc=$?
+              [ -z "$RENEW" ] || kill "$RENEW" 2>/dev/null || true
+              if [ -n "$LEASE" ]; then
+                result=success; [ "$rc" -eq 0 ] || result=failed
+                set -- --data-urlencode "result=$result"
+                [ -z "$REASON" ] || set -- "$@" --data-urlencode "reason=$REASON"
+                hub -o /dev/null -X DELETE -G "$@" "$HUB_URL/leases/$LEASE" \
+                  && log "Place given back ($result)" \
+                  || log "Could not give the place back: it expires by itself"
+              fi
+              if [ "$rc" -eq 0 ] && [ -n "$IMAGE" ]; then
+                running=" $(docker ps --format '{{.Image}}' | sort -u | tr '\n' ' ') "
+                for ref in $(docker images "$IMAGE" --format '{{.Repository}}:{{.Tag}}'); do
+                  case "$running" in *" $ref "*) continue ;; esac
+                  docker rmi "$ref" >/dev/null 2>&1 && log "Removed $ref" || log "Kept $ref (in use)"
+                done
+              fi
+              rm -rf "$tmp" "$INCOMING"
+              rmdir .incoming 2>/dev/null || true
+              exit "$rc"
+            }
+            trap finish EXIT
+
+            # 1. A place on the server: the hub's lease, renewed every 30 s;
+            # when the hub cannot be reached, a local lock (one deploy at a time).
+            url="$HUB_URL/leases"; [ -z "$HUB_DEPLOYMENT" ] || url="$url?deployment=$HUB_DEPLOYMENT"
+            deadline=$(( $(date +%s) + QUEUE_TIMEOUT ))
+            while :; do
+              code=$(hub -o "$tmp/lease" -w '%{http_code}' -X POST "$url" || true)
+              case "$code" in
+                201)
+                  LEASE=$(sed -n 's/.*"id":"\(lease_[0-9a-f]*\)".*/\1/p' "$tmp/lease")
+                  log "Took a place on the server (deploy #${HUB_DEPLOYMENT:-none})"
+                  break ;;
+                409)
+                  if grep -q queue_full "$tmp/lease" && [ "$(date +%s)" -lt "$deadline" ]; then
+                    log "Every place is taken: waiting"; sleep 30; continue
+                  fi
+                  log "The hub refused the place: $(cat "$tmp/lease")"; exit 1 ;;
+                000|5??)
+                  log "The hub cannot be reached ($code): a local lock instead, one deploy at a time"
+                  exec 9>"${TMPDIR:-/tmp}/deploy-ssh.lock"; flock 9; LOCKED=1
+                  break ;;
+                *)
+                  log "The hub answered $code: $(cat "$tmp/lease")"; exit 1 ;;
+              esac
+            done
+            if [ -n "$LEASE" ]; then
+              main=$$
+              (
+                while sleep 30; do
+                  c=$(hub -o /dev/null -w '%{http_code}' -X PUT "$HUB_URL/leases/$LEASE" || true)
+                  if [ "$c" = 409 ]; then log "The lease ended: stopping"; kill "$main"; exit 0; fi
+                done
+              ) &
+              RENEW=$!
+            fi
+
+            # The files this run copied (the compose file, the artifact) go into
+            # place only now: a deploy still running is never changed under it.
+            if [ -d "$INCOMING" ]; then
+              cp -a "$INCOMING/." . || fail "Putting the copied files in place failed"
+              log "Copied files put in place"
+            fi
+            # What a run stopped midway left behind (older than a day).
+            find .incoming -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+
+            # 2. The env files: each written to a temporary file first, all
+            # put in place only when every one arrived; values never printed.
+            if [ -z "$LOCKED" ]; then
+              code=$(hub -o "$tmp/env.json" -w '%{http_code}' "$HUB_URL/env" || true)
+              [ "$code" = 200 ] || fail "Listing the env files failed ($code)"
+              files=$(grep -o '"name":"[^"]*","path":"[^"]*"' "$tmp/env.json" \
+                | sed 's/"name":"\([^"]*\)","path":"\([^"]*\)"/\1 \2/' || true)
+              echo "$files" | while read -r name path; do
+                [ -n "$name" ] || continue
+                code=$(hub -o "$tmp/env-$name" -w '%{http_code}' "$HUB_URL/env/$name?format=dotenv" || true)
+                if [ "$code" != 200 ]; then
+                  log "The env file $name was refused ($code): $(cat "$tmp/env-$name")"
+                  echo "$name $code" > "$tmp/refused"; exit 1
+                fi
+              done || {
+                read -r name code < "$tmp/refused"
+                fail "The env file $name was refused ($code): the old files are kept"
+              }
+              echo "$files" | while read -r name path; do
+                [ -n "$name" ] || continue
+                mkdir -p "$(dirname "$path")"
+                mv "$tmp/env-$name" "$path"
+                log "Env file $name written to $path"
+              done
+            else
+              log "Env files kept as they are (the hub cannot be reached)"
+            fi
+
+            # 3. The image: this commit's, pinned in the compose file, so a
+            # plain `docker compose ...` on the server always means this deploy.
+            if [ -n "$IMAGE" ]; then
+              [ -z "$GHCR_PAT" ] || echo "$GHCR_PAT" | docker login "$REGISTRY" -u "$GHCR_USER" --password-stdin >/dev/null
+              docker pull -q "$IMAGE:$IMAGE_TAG" >/dev/null \
+                || fail "The image $IMAGE:$IMAGE_TAG cannot be pulled (deleted, never pushed, or no access: GHCR_PAT)"
+              if [ -f "$COMPOSE_FILE" ]; then
+                sed -i "s|^\( *image:\).*|\1 $IMAGE:$IMAGE_TAG|" "$COMPOSE_FILE"
+                grep -q "image: $IMAGE:$IMAGE_TAG" "$COMPOSE_FILE"
+              fi
+            fi
+
+            # 4. Deploy, then wait until every container is healthy (every 2 s).
+            sh -c "$DEPLOY_COMMAND" || fail "The deploy command failed"
+            if [ "$HEALTH" = compose ]; then
+              tries=$(( HEALTH_TIMEOUT / 2 ))
+              i=0
+              while :; do
+                bad=0
+                for id in $(docker compose ps -q); do
+                  s=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")
+                  case "$s" in healthy|running) ;; *) bad=1 ;; esac
+                done
+                [ "$bad" -eq 0 ] && break
+                i=$((i + 1))
+                if [ "$i" -ge "$tries" ]; then
+                  docker compose ps; docker compose logs --tail 100
+                  fail "Not healthy after ${HEALTH_TIMEOUT}s"
+                fi
+                sleep 2
+              done
+              docker compose ps
+            fi
+            log "Deployed"
+
+      - name: Summary
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          WHAT: ${{ inputs.image_tag != '' && format('{0}/{1}:{2}', vars.IMAGE_REGISTRY || 'ghcr.io', github.repository, inputs.image_tag) || format('artifact {0} of run {1}', inputs.artifact_name, inputs.build_run_id) }}
+          NUMBER: ${{ inputs.hub_deployment }}
+        run: |
+          {
+            echo "## Deployment $STATUS"
+            echo
+            echo "| Item | Details |"
+            echo "|------|---------|"
+            echo "| **Deployed** | \`${WHAT,,}\` |"
+            echo "| **Hub deploy** | ${NUMBER:+#}${NUMBER:-none} |"
+            echo "| **Time** | $(date -u +'%Y-%m-%d %H:%M:%S UTC') |"
+          } >> "$GITHUB_STEP_SUMMARY"
