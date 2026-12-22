@@ -1,0 +1,122 @@
+name: Scan image
+
+# Reusable: scan an image build-image.yml pushed (trivy), for the
+# vulnerabilities found since. It builds and deploys nothing.
+# Documentation: scan-image.yml.md
+#
+# The scan is build-image.yml's: the same Trivy, database and rules. Change
+# them in both files.
+
+on:
+  workflow_call:
+    inputs:
+      image_tag:
+        description: 'The image to scan: its tag (the full commit hash)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Resolve image name and tag
+        id: meta
+        env:
+          REGISTRY: ${{ vars.IMAGE_REGISTRY || 'ghcr.io' }}
+          TAG: ${{ inputs.image_tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::image_tag must be a full commit hash"
+            exit 1
+          fi
+          echo "registry=$REGISTRY" >> "$GITHUB_OUTPUT"
+          echo "image=$REGISTRY/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "day=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ steps.meta.outputs.registry }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull the image
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+        run: docker pull --quiet "$IMAGE"
+
+      # A BuildKit builder that can keep layers in the Actions cache (type=gha);
+      # one already there (a runner shared by several runs) is used again.
+      - name: Set up the builder
+        run: docker buildx create --use --name builder --driver docker-container 2>/dev/null || docker buildx use builder
+
+      # Trivy with its vulnerability database, kept in this repository's
+      # Actions cache for the day: the first run of a day downloads it, the
+      # others reuse it (at most a day old). Built as an image (trivy and the
+      # database in /cache), cached like the image's layers (scope per day),
+      # so the scan mounts nothing from the runner (a runner in a container,
+      # as act runs it, has no such folder on the Docker host).
+      - name: Write the database step
+        env:
+          TRIVY_IMAGE: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+        run: |
+          mkdir -p "$RUNNER_TEMP/trivy-db"
+          cat > "$RUNNER_TEMP/trivy-db/Dockerfile" <<EOF
+          FROM $TRIVY_IMAGE
+          ARG DAY
+          RUN echo "\$DAY" && trivy image --download-db-only --no-progress --cache-dir /cache
+          EOF
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ runner.temp }}/trivy-db
+          build-args: DAY=${{ steps.meta.outputs.day }}
+          load: true
+          tags: trivy-db:${{ steps.meta.outputs.day }}
+          cache-from: type=gha,scope=trivy-db-${{ steps.meta.outputs.day }}
+          cache-to: type=gha,scope=trivy-db-${{ steps.meta.outputs.day }},mode=max
+
+      # The report is this step's log. Trivy ends with 10 when it finds any and
+      # with 1 when it could not scan, which fails this step.
+      - name: Scan the image (trivy)
+        id: scan
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          TRIVY: trivy-db:${{ steps.meta.outputs.day }}
+        run: |
+          code=0
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            "$TRIVY" image --cache-dir /cache --skip-db-update \
+            --severity HIGH,CRITICAL --ignore-unfixed --exit-code 10 --no-progress \
+            "$IMAGE" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" != 0 ] && [ "$code" != 10 ]; then exit "$code"; fi
+
+      # Project Hub tells vulnerabilities from a scan that did not work by this
+      # step's name: keep it.
+      - name: Vulnerabilities found
+        if: steps.scan.outputs.code == '10'
+        run: |
+          echo "::error::The image has HIGH or CRITICAL vulnerabilities that have a fix: see the step before"
+          exit 1
+
+      - name: Summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+          STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## Scan $STATUS"
+            echo
+            echo "| Item | Details |"
+            echo "|------|---------|"
+            echo "| **Image** | \`$IMAGE\` |"
+            echo "| **Time** | $(date -u +'%Y-%m-%d %H:%M:%S UTC') |"
+          } >> "$GITHUB_STEP_SUMMARY"

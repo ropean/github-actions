@@ -55,6 +55,13 @@ For detailed documentation, see [update-scoop.yml.md](update-scoop.yml.md).
 
 Builds a project's Docker image, scans it with Trivy and pushes it to GitHub Container Registry, tagged with the commit. The build half of a deploy through Project Hub.
 
+### Scan Image
+
+**File:** `.github/workflows/scan-image.yml`  
+**Documentation:** [scan-image.yml.md](scan-image.yml.md)
+
+Scans an image Build Image pushed, for the vulnerabilities found since. Builds and deploys nothing.
+
 ### Deploy via SSH
 
 **File:** `.github/workflows/deploy-ssh.yml`  
