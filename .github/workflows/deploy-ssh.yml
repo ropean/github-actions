@@ -98,6 +98,42 @@ jobs:
     timeout-minutes: 30
     environment: ${{ inputs.environment }}
     steps:
+      # The deploy path made when it is missing, and writable by the SSH user:
+      # through sudo when that user may use it without a password. Only the
+      # folder itself changes hands, never what is in it.
+      - name: Prepare the deploy path
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        env:
+          DEPLOY_PATH: ${{ vars.SSH_DEPLOY_PATH }}
+        with:
+          host: ${{ secrets.SSH_HOST }}
+          username: ${{ secrets.SSH_USERNAME }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          port: ${{ secrets.SSH_PORT || 22 }}
+          version: 1.8.2
+          command_timeout: 1m
+          envs: DEPLOY_PATH
+          script: |
+            set -eu
+            fail() { echo "[deploy] $*"; exit 1; }
+            case "$DEPLOY_PATH" in
+              '') fail "SSH_DEPLOY_PATH is not set (Project Hub syncs it)" ;;
+              *..*|/) fail "SSH_DEPLOY_PATH cannot be $DEPLOY_PATH" ;;
+              /*) ;;
+              *) fail "SSH_DEPLOY_PATH must be an absolute path, not $DEPLOY_PATH" ;;
+            esac
+            me=$(id -un)
+            if [ ! -d "$DEPLOY_PATH" ]; then
+              mkdir -p "$DEPLOY_PATH" 2>/dev/null || sudo -n mkdir -p "$DEPLOY_PATH" 2>/dev/null \
+                || fail "$DEPLOY_PATH does not exist and $me cannot create it: create it once on the server, owned by $me"
+              echo "[deploy] Created $DEPLOY_PATH"
+            fi
+            if [ ! -w "$DEPLOY_PATH" ] || [ ! -x "$DEPLOY_PATH" ]; then
+              sudo -n chown "$(id -u):$(id -g)" "$DEPLOY_PATH" 2>/dev/null \
+                || fail "$me cannot write to $DEPLOY_PATH: make $me its owner once on the server"
+              echo "[deploy] $me now owns $DEPLOY_PATH"
+            fi
+
       # Only the files to copy (sparse), from the commit deployed.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: inputs.files != ''

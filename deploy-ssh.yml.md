@@ -10,6 +10,10 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 - When the hub cannot be reached, a local lock (`flock`) lets one deploy run at a time, and the log says so
 - The files copied (the compose file, the artifact) land in the run's own folder (`.incoming/<run>` under the deploy path) and are put in place only once the place is held: a deploy still running is never changed under it
 
+### ✅ Makes its own Folder
+
+- The deploy path is created when it is missing, and made writable for the SSH user (the folder itself, not what is in it), through `sudo` when that user may use it without a password; otherwise the deploy fails and says what to do once on the server
+
 ### ✅ Env Files from the Hub
 
 - Every env file of the project, pulled with `format=dotenv` into temporary files (mode 600) and put in place only when all of them arrived
