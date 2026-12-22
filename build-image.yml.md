@@ -22,7 +22,7 @@ A reusable workflow that builds a project's Docker image, scans it with Trivy an
 ### ✅ Everything Pinned
 
 - Actions by commit SHA, Trivy by version and digest, the runner by version (`ubuntu-24.04`)
-- Nothing upgrades by itself: an upgrade is a commit here, and callers pin this repository's commit too
+- Nothing upgrades by itself: an upgrade is a commit here, and it reaches the callers when the tag `v1` moves to it
 
 ## Usage
 
@@ -46,7 +46,7 @@ on:
         type: string
 jobs:
   build:
-    uses: ropean/github-actions/.github/workflows/build-image.yml@<commit>
+    uses: ropean/github-actions/.github/workflows/build-image.yml@v1
     with:
       sha: ${{ inputs.sha }}
     permissions:
@@ -55,7 +55,7 @@ jobs:
     secrets: inherit
 ```
 
-Project Hub shows this file with `<commit>` filled in (Settings → the project → GitHub Actions → Workflow files). Pin a commit, not a branch.
+Project Hub gives this file filled in for each project. `v1` is the tested version: it moves once a project has deployed with a change (Project Hub, `docs/deployment.md`, Upgrading the workflows).
 
 ### Other Dockerfiles
 

@@ -66,7 +66,7 @@ on:
         type: string
 jobs:
   deploy:
-    uses: ropean/github-actions/.github/workflows/deploy-ssh.yml@<commit>
+    uses: ropean/github-actions/.github/workflows/deploy-ssh.yml@v1
     with:
       environment: US-West
       image_tag: ${{ inputs.image_tag }}
@@ -88,7 +88,7 @@ The build uploads an artifact (keep it short: `retention-days: 1` to `3`); the d
 ```yaml
 jobs:
   deploy:
-    uses: ropean/github-actions/.github/workflows/deploy-ssh.yml@<commit>
+    uses: ropean/github-actions/.github/workflows/deploy-ssh.yml@v1
     with:
       environment: US-West
       build_run_id: ${{ inputs.build_run_id }}
