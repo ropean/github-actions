@@ -129,10 +129,20 @@ jobs:
             --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --no-progress \
             "$IMAGE"
 
+      # Now and then the registry fails a push that works a moment later (GHCR:
+      # "unknown blob"): up to 3 tries. Layers that arrived are not sent again.
       - name: Push the image
         env:
           IMAGE: ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-        run: docker push "$IMAGE"
+        run: |
+          for wait in 5 15 0; do
+            if docker push "$IMAGE"; then exit 0; fi
+            [ "$wait" -gt 0 ] || break
+            echo "::warning::Pushing the image failed; trying again in $wait seconds"
+            sleep "$wait"
+          done
+          echo "::error::Pushing the image failed 3 times"
+          exit 1
 
       - name: Summary
         if: always()

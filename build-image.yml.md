@@ -13,6 +13,7 @@ A reusable workflow that builds a project's Docker image, scans it with Trivy an
 ### ✅ Scanned before Pushed
 
 - Loaded locally, scanned with Trivy (HIGH and CRITICAL with a fix available fail the build), pushed only when clean
+- A push the registry fails is tried again, up to 3 times
 - The Trivy database is fetched once a day and kept in the GitHub Actions cache
 
 ### ✅ Fast Rebuilds
