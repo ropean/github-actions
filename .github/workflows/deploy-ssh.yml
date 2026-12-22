@@ -6,9 +6,10 @@ name: Deploy via SSH
 # deploy-ssh.yml.md
 #
 # On the server: take a place from the hub (a lease, renewed in the
-# background; a local lock when the hub cannot be reached), pull the env
-# files, run the deploy command, wait until healthy, give the place back,
-# then remove this project's older images.
+# background; a local lock when the hub cannot be reached), pull the image
+# and the env files, run the deploy command, restart what still runs on an
+# older env file, wait until healthy, give the place back, then remove this
+# project's older images.
 #
 # Every action, tool and image is pinned. Nothing private (hosts, paths)
 # belongs in this public file: the environment's secrets and variables,
@@ -48,17 +49,17 @@ on:
         type: string
         default: ''
       files:
-        description: 'Files of the repository to copy to the deploy path (comma separated)'
+        description: 'Files of the repository to copy to the deploy path (patterns, comma separated)'
         required: false
         type: string
-        default: deploy/docker/docker-compose.yml
+        default: deploy/docker/docker-compose*.yml
       strip_components:
         description: 'Leading folders removed from the copied files'' paths'
         required: false
         type: number
         default: 2
       compose_file:
-        description: 'The compose file on the server whose image: lines get the tag'
+        description: 'The compose file on the server that says what runs (COMPOSE_FILE in .env chooses others)'
         required: false
         type: string
         default: docker-compose.yml
@@ -134,12 +135,13 @@ jobs:
               echo "[deploy] $me now owns $DEPLOY_PATH"
             fi
 
-      # Only the files to copy (sparse), from the commit deployed.
+      # Only the files to copy (sparse; a list of several takes the whole
+      # repository), from the commit deployed.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: inputs.files != ''
         with:
           ref: ${{ inputs.ref || inputs.image_tag || github.sha }}
-          sparse-checkout: ${{ inputs.files }}
+          sparse-checkout: ${{ !contains(inputs.files, ',') && inputs.files || '' }}
           sparse-checkout-cone-mode: false
 
       - name: Copy the files to the server
@@ -201,7 +203,7 @@ jobs:
           HUB_KEY: ${{ secrets.HUB_DEPLOY_KEY }}
           HUB_DEPLOYMENT: ${{ inputs.hub_deployment }}
           RUN_ID: ${{ github.run_id }}
-          COMPOSE_FILE: ${{ inputs.compose_file }}
+          COMPOSE_NAME: ${{ inputs.compose_file }}
           DEPLOY_COMMAND: ${{ inputs.command }}
           INCOMING: .incoming/${{ github.run_id }}-${{ github.run_attempt }}
           HEALTH: ${{ inputs.health }}
@@ -215,7 +217,7 @@ jobs:
           # drone-ssh, the binary the action downloads; pinned like everything else.
           version: 1.8.2
           command_timeout: ${{ inputs.command_timeout }}
-          envs: INCOMING,IMAGE,REGISTRY,IMAGE_TAG,GHCR_USER,GHCR_PAT,DEPLOY_PATH,HUB_URL,HUB_KEY,HUB_DEPLOYMENT,RUN_ID,COMPOSE_FILE,DEPLOY_COMMAND,HEALTH,HEALTH_TIMEOUT,QUEUE_TIMEOUT
+          envs: INCOMING,IMAGE,REGISTRY,IMAGE_TAG,GHCR_USER,GHCR_PAT,DEPLOY_PATH,HUB_URL,HUB_KEY,HUB_DEPLOYMENT,RUN_ID,COMPOSE_NAME,DEPLOY_COMMAND,HEALTH,HEALTH_TIMEOUT,QUEUE_TIMEOUT
           script: |
             set -eu
             umask 077
@@ -283,7 +285,9 @@ jobs:
             if [ -n "$LEASE" ]; then
               main=$$
               (
-                while sleep 30; do
+                # Its output elsewhere: the sleep left over at the end would
+                # hold the SSH session open.
+                while sleep 30 >/dev/null 2>&1; do
                   c=$(hub -o /dev/null -w '%{http_code}' -X PUT "$HUB_URL/leases/$LEASE" || true)
                   if [ "$c" = 409 ]; then log "The lease ended: stopping"; kill "$main"; exit 0; fi
                 done
@@ -300,8 +304,28 @@ jobs:
             # What a run stopped midway left behind (older than a day).
             find .incoming -mindepth 1 -maxdepth 1 -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
 
-            # 2. The env files: each written to a temporary file first, all
+            # 2. The image, pulled before anything changes.
+            if [ -n "$IMAGE" ]; then
+              [ -z "$GHCR_PAT" ] || echo "$GHCR_PAT" | docker login "$REGISTRY" -u "$GHCR_USER" --password-stdin >/dev/null
+              docker pull -q "$IMAGE:$IMAGE_TAG" >/dev/null \
+                || fail "The image $IMAGE:$IMAGE_TAG cannot be pulled (deleted, never pushed, or no access: GHCR_PAT)"
+            fi
+
+            # Where the compose files name this commit's image: APP_IMAGE in
+            # .env when they read it (any number of files; other images stay
+            # as they are), else the image: lines of the one compose file.
+            compose=""; [ ! -f "$COMPOSE_NAME" ] || compose=1
+            app_image=""
+            if [ -n "$compose" ] && [ -n "$IMAGE" ] && cat ./*.yml | grep -v '^ *#' | grep -q 'image:.*\${APP_IMAGE[:}?-]'; then
+              app_image=1
+            fi
+            with_app_image() { sed '/^APP_IMAGE=/d' "$1"; echo "APP_IMAGE=$IMAGE:$IMAGE_TAG"; }
+
+            # 3. The env files: each written to a temporary file first, all
             # put in place only when every one arrived; values never printed.
+            # One that did not change is left alone: its time says since when
+            # it is in place.
+            files=""
             if [ -z "$LOCKED" ]; then
               code=$(hub -o "$tmp/env.json" -w '%{http_code}' "$HUB_URL/env" || true)
               [ "$code" = 200 ] || fail "Listing the env files failed ($code)"
@@ -320,28 +344,89 @@ jobs:
               }
               echo "$files" | while read -r name path; do
                 [ -n "$name" ] || continue
+                if [ -n "$app_image" ] && [ "$path" = .env ]; then
+                  with_app_image "$tmp/env-$name" > "$tmp/with-image"
+                  mv "$tmp/with-image" "$tmp/env-$name"
+                fi
+                if cmp -s "$tmp/env-$name" "$path"; then
+                  log "Env file $name ($path) is unchanged"; continue
+                fi
                 mkdir -p "$(dirname "$path")"
-                mv "$tmp/env-$name" "$path"
+                mv -f "$tmp/env-$name" "$path"
                 log "Env file $name written to $path"
               done
             else
               log "Env files kept as they are (the hub cannot be reached)"
             fi
 
-            # 3. The image: this commit's, pinned in the compose file, so a
-            # plain `docker compose ...` on the server always means this deploy.
-            if [ -n "$IMAGE" ]; then
-              [ -z "$GHCR_PAT" ] || echo "$GHCR_PAT" | docker login "$REGISTRY" -u "$GHCR_USER" --password-stdin >/dev/null
-              docker pull -q "$IMAGE:$IMAGE_TAG" >/dev/null \
-                || fail "The image $IMAGE:$IMAGE_TAG cannot be pulled (deleted, never pushed, or no access: GHCR_PAT)"
-              if [ -f "$COMPOSE_FILE" ]; then
-                sed -i "s|^\( *image:\).*|\1 $IMAGE:$IMAGE_TAG|" "$COMPOSE_FILE"
-                grep -q "image: $IMAGE:$IMAGE_TAG" "$COMPOSE_FILE"
+            # 4. The image pinned, so a plain `docker compose ...` on the
+            # server always means this deploy.
+            if [ -n "$compose" ]; then
+              # Another compose file than the default, unless .env chooses.
+              if [ "$COMPOSE_NAME" != docker-compose.yml ] && ! grep -qs '^COMPOSE_FILE=' .env; then
+                export COMPOSE_FILE="$COMPOSE_NAME"
               fi
+              if [ -n "$app_image" ]; then
+                if ! grep -qsxF "APP_IMAGE=$IMAGE:$IMAGE_TAG" .env; then
+                  { [ ! -f .env ] || cat .env; } > "$tmp/env-now"
+                  with_app_image "$tmp/env-now" > "$tmp/with-image"
+                  mv -f "$tmp/with-image" .env
+                fi
+              elif [ -n "$IMAGE" ]; then
+                sed -i "s|^\( *image:\).*|\1 $IMAGE:$IMAGE_TAG|" "$COMPOSE_NAME"
+              fi
+              docker compose config > "$tmp/config" || fail "The compose files are not valid (docker compose config)"
+              [ -z "$IMAGE" ] || grep -qE "^ *image: [\"']?$IMAGE:$IMAGE_TAG[\"']?\$" "$tmp/config" \
+                || fail "No service runs this project's image: write image: \${APP_IMAGE:-<name>:local} in the compose files"
             fi
 
-            # 4. Deploy, then wait until every container is healthy (every 2 s).
+            # 5. An env file mounted into a container belongs to the user the
+            # image runs as (a number, or a name in the image's /etc/passwd),
+            # readable by nobody else but who deploys.
+            is_mounted() { sed -n 's/^ *source: //p' "$tmp/config" | tr -d "\"'" | grep -qxF "$(pwd)/${1#./}"; }
+            image_uid() {
+              u=$(docker image inspect -f '{{.Config.User}}' "$IMAGE:$IMAGE_TAG"); u=${u%%:*}
+              case "$u" in
+                '') echo 0 ;;
+                *[!0-9]*)
+                  c=$(docker create "$IMAGE:$IMAGE_TAG" none)
+                  docker cp "$c:/etc/passwd" - 2>/dev/null | tar -xOf - | awk -F: -v u="$u" '$1 == u { print $3 }'
+                  docker rm "$c" >/dev/null ;;
+                *) echo "$u" ;;
+              esac
+            }
+            if [ -n "$compose" ] && [ -n "$IMAGE" ] && [ -n "$files" ]; then
+              uid=$(image_uid)
+              [ -n "$uid" ] || fail "The image's USER is not in its /etc/passwd: use a number (USER 1000:1000)"
+              mode=0400; [ "$(id -u)" -eq 0 ] || mode=0440
+              echo "$files" | while read -r name path; do
+                [ -n "$name" ] && is_mounted "$path" || continue
+                [ "$uid" -ne 0 ] || continue
+                [ "$(stat -c '%u %a' "$path")" != "$uid ${mode#0}" ] || continue
+                { chown "$uid:$(id -g)" "$path" 2>/dev/null && chmod "$mode" "$path"; } \
+                  || { sudo -n chown "$uid:$(id -g)" "$path" 2>/dev/null && sudo -n chmod "$mode" "$path"; } \
+                  || { echo "$path" > "$tmp/refused"; exit 1; }
+              done || fail "$(id -un) cannot give $(cat "$tmp/refused") to uid $uid, the user the container runs as: deploy as root or allow sudo without a password"
+            fi
+
+            # 6. Deploy. A container that was not made again still runs on
+            # the env file it read when it started: restart the ones whose
+            # mounted env file is newer. Then wait until every container is
+            # healthy (every 2 s).
             sh -c "$DEPLOY_COMMAND" || fail "The deploy command failed"
+            if [ -n "$compose" ] && [ -n "$files" ]; then
+              for id in $(docker compose ps -q); do
+                touch -d "$(docker inspect -f '{{.State.StartedAt}}' "$id")" "$tmp/started"
+                docker inspect -f '{{range .Mounts}}{{println .Source}}{{end}}' "$id" > "$tmp/mounts"
+                echo "$files" | while read -r name path; do
+                  [ -n "$name" ] && grep -qxF "$(pwd)/${path#./}" "$tmp/mounts" || continue
+                  [ "$path" -nt "$tmp/started" ] || continue
+                  docker restart "$id" >/dev/null || exit 1
+                  log "Restarted $(docker inspect -f '{{.Name}}' "$id" | tr -d /): $path changed"
+                  break
+                done || fail "Restarting a container for its changed env file failed"
+              done
+            fi
             if [ "$HEALTH" = compose ]; then
               tries=$(( HEALTH_TIMEOUT / 2 ))
               i=0

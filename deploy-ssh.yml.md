@@ -18,10 +18,14 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 
 - Every env file of the project, pulled with `format=dotenv` into temporary files (mode 600) and put in place only when all of them arrived
 - A missing required value fails the deploy and keeps the old files; values are never printed
+- One that did not change is left alone. A container that mounts one that did (`./app.env:/app/.env:ro`) and was not made again is restarted, so the application reads it; other containers are not touched
+- A mounted env file belongs to the user the image runs as (`USER`, best a number), mode `0400` (`0440` when the SSH user is not root)
 
 ### ✅ Exactly this Commit
 
-- The compose file's `image:` lines are set to `ghcr.io/<owner>/<repo>:<commit>`, so a plain `docker compose up` on the server means this deploy
+- Write `image: ${APP_IMAGE:-<name>:local}` on the services that run the project's image: the deploy puts `APP_IMAGE=ghcr.io/<owner>/<repo>:<commit>` into `.env`, so a plain `docker compose up` on the server means this deploy. Any number of compose files (`include:`), and other images (a database) stay as they are
+- Compose files that do not use `APP_IMAGE`: every `image:` line of `compose_file` is set to that image instead
+- `COMPOSE_FILE` in `.env` chooses which compose files run
 - After a successful deploy, this project's older images are removed (`docker rmi`; images still in use are kept)
 
 ### ✅ Says Why it Failed
@@ -111,9 +115,9 @@ Name the artifact in the project's GitHub settings on the hub (Artifact): the hu
 | `build_run_id`           | No       | `''`                                                        | The build run whose artifact is deployed                     |
 | `artifact_name`          | No       | `''`                                                        | The artifact of `build_run_id` to copy to the server         |
 | `hub_deployment`         | No       | `''`                                                        | The hub's deploy number; empty: take a free place            |
-| `files`                  | No       | `deploy/docker/docker-compose.yml`                          | Files to copy to the deploy path (comma separated)           |
+| `files`                  | No       | `deploy/docker/docker-compose*.yml`                         | Files to copy to the deploy path (patterns, comma separated) |
 | `strip_components`       | No       | `2`                                                         | Leading folders removed from the copied files' paths         |
-| `compose_file`           | No       | `docker-compose.yml`                                        | The compose file whose `image:` lines get the tag            |
+| `compose_file`           | No       | `docker-compose.yml`                                        | The compose file that runs, unless `.env` has `COMPOSE_FILE` |
 | `command`                | No       | `docker compose pull && docker compose up -d --remove-orphans` | The deploy command, run in the deploy path               |
 | `health`                 | No       | `compose`                                                   | `compose`: wait until healthy; `none`: do not wait           |
 | `health_timeout_seconds` | No       | `120`                                                       | How long to wait for healthy                                 |
