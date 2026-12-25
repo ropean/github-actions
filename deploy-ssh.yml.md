@@ -28,6 +28,23 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 - `COMPOSE_FILE` in `.env` chooses which compose files run
 - After a successful deploy, this project's older images are removed (`docker rmi`; images still in use are kept)
 
+### ✅ Several Instances of One Image
+
+- Each instance is an environment of its own: its folder, `.env`, `app.env` and key. `NAME_SUFFIX` in its `.env` (empty, or a hyphen and lower-case letters or digits: `-staging`) keeps it apart, when the compose file's `name:`, `container_name`, network and volume names end in `${NAME_SUFFIX:-}`; another form of suffix fails the deploy
+- A compose project of the same name that belongs to another folder fails the deploy (`<name> already runs from <folder>: set another NAME_SUFFIX`), instead of taking over its containers and volumes. A folder moved on purpose: `docker compose down` in the old one first (named volumes stay)
+
+### ✅ Checks the Settings First
+
+- A service with the label `project-hub.check-config: <command>` runs that command once with the new image and the new env files (`docker compose run --rm --no-deps -T <service> <command>`, 120 seconds at most) before the deploy command starts. Not 0: the deploy fails and the container that runs is not touched
+- The command is what comes after the image's `ENTRYPOINT`: `check-config` when that is the application, `dist/server/index.js check-config` when it is `node`. The deploy prints no value of an env file; what the command prints is in the log, so it must not either
+- Without the label nothing is checked
+
+### ✅ Puts the Files Back
+
+- A failure before the deploy command starts (an image that cannot be pulled, an env file refused, settings refused, the run stopped) puts back the compose files, `.env` and the other env files, with their owner and mode, and removes those that were not there before
+- With an artifact, its own files are not put back (they can be large), only the compose file and the env files
+- Once the deploy command has started, the new files stay
+
 ### ✅ Says Why it Failed
 
 - The image is pulled before anything changes: one that is gone (deleted, never pushed, no access) fails the deploy with that reason
@@ -37,6 +54,8 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 ### ✅ Healthy or Failed
 
 - Waits until every compose container is healthy (or running, without a health check), checking every 2 seconds, then prints `docker compose ps`; on timeout it prints the logs and fails
+
+- Warns, without failing, when a container keeps data in a volume without a name (64 hex digits): it is left behind when the container is made again
 
 ### ✅ Nothing Private in Public
 
@@ -143,7 +162,7 @@ Project Hub writes these into the project's GitHub environment when the project 
 
 - **No `concurrency` with `cancel-in-progress`** on the deploy: the hub's queue decides what runs; a cancelled deploy would hold its place until the lease expires.
 - **Short artifact retention** (1 to 3 days) for non-Docker builds.
-- The server user needs Docker (or the rights the `command` needs), `curl`, `sed` and `flock`.
+- The server user needs Docker (or the rights the `command` needs), `curl`, `sed`, `awk`, `flock` and `timeout` (coreutils).
 
 ## Notes
 

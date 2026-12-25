@@ -231,12 +231,51 @@ jobs:
             tmp=$(mktemp -d "${TMPDIR:-/tmp}/deploy.XXXXXX")
             hub() { curl -sS --max-time 20 -H "Authorization: Bearer $HUB_KEY" -H "X-GitHub-Run-Id: $RUN_ID" "$@"; }
 
+            # The files a deploy changes, as they were before: until the deploy
+            # command starts, a failure puts them back. $OLD is on the disk of
+            # the deploy path, so a file moved there and back is the same file,
+            # owner and mode too. $OLD/list, a line each: how it was kept
+            # (copied, moved, owner; none: there was no such file), its number,
+            # owner, mode and path.
+            OLD="$INCOMING.old"
+            keep() { # copied|moved|owner <path>: before its first change
+              [ -d "$OLD" ] || mkdir -p "$OLD"
+              [ ! -f "$OLD/list" ] || ! cut -d' ' -f5- "$OLD/list" | grep -qxF -- "$2" || return 0
+              if [ ! -e "$2" ]; then echo "none 0 - - $2" >> "$OLD/list"; return 0; fi
+              n=$(( $(cat "$OLD/list" 2>/dev/null | wc -l) + 1 ))
+              how=$1; was=$(stat -c '%u:%g %a' "$2")
+              [ "$how" != copied ] || cp -p "$2" "$OLD/$n" || fail "Keeping a copy of $2 failed"
+              echo "$how $n $was $2" >> "$OLD/list"
+              [ "$how" != moved ] || mv -f "$2" "$OLD/$n"
+            }
+            put_back() {
+              while read -r how n own mode path; do
+                case "$how" in
+                  none) rm -f "$path" ;;
+                  # Written into the file that is there: a container may have it mounted.
+                  copied) cp -p "$OLD/$n" "$path" ;;
+                  moved) [ ! -e "$OLD/$n" ] || mv -f "$OLD/$n" "$path" ;;
+                esac || { log "Could not put $path back: its old version stays in $DEPLOY_PATH/$OLD for a day"; KEEP_OLD=1; continue; }
+                [ "$how" != none ] || continue
+                [ "$(stat -c '%u:%g %a' "$path")" = "$own $mode" ] \
+                  || { chown "$own" "$path" && chmod "$mode" "$path"; } 2>/dev/null \
+                  || { sudo -n chown "$own" "$path" && sudo -n chmod "$mode" "$path"; } 2>/dev/null \
+                  || log "Could not give $path back its owner and mode ($own $mode)"
+              done < "$OLD/list"
+              [ -n "$KEEP_OLD" ] || log "The files are as they were before this deploy"
+            }
+
             # Give the place back (the result is the script's), then remove
             # this project's older images: only once the place is free.
-            LEASE=""; RENEW=""; LOCKED=""
+            LEASE=""; RENEW=""; LOCKED=""; STARTED=""; DONE=""; KEEP_OLD=""
             finish() {
               rc=$?
+              # Whatever fails here, the rest still runs; nobody may be reading the log any more.
+              set +e; trap '' HUP INT TERM PIPE
+              # Stopped by a signal: bash comes here with the status of the command before.
+              [ -n "$DONE" ] || [ "$rc" -ne 0 ] || { rc=143; REASON="${REASON:-Stopped before it was done}"; }
               [ -z "$RENEW" ] || kill "$RENEW" 2>/dev/null || true
+              [ "$rc" -eq 0 ] || [ -n "$STARTED" ] || [ ! -f "$OLD/list" ] || put_back
               if [ -n "$LEASE" ]; then
                 result=success; [ "$rc" -eq 0 ] || result=failed
                 set -- --data-urlencode "result=$result"
@@ -253,10 +292,13 @@ jobs:
                 done
               fi
               rm -rf "$tmp" "$INCOMING"
+              [ -n "$KEEP_OLD" ] || rm -rf "$OLD"
               rmdir .incoming 2>/dev/null || true
               exit "$rc"
             }
             trap finish EXIT
+            # bash comes to finish by itself when a signal ends it; dash does not.
+            [ -n "${BASH_VERSION:-}" ] || trap 'exit 143' HUP INT TERM PIPE
 
             # 1. A place on the server: the hub's lease, renewed every 30 s;
             # when the hub cannot be reached, a local lock (one deploy at a time).
@@ -298,6 +340,12 @@ jobs:
             # The files this run copied (the compose file, the artifact) go into
             # place only now: a deploy still running is never changed under it.
             if [ -d "$INCOMING" ]; then
+              # An artifact can be large: only the compose file is kept then.
+              (cd "$INCOMING" && find . ! -type d) | sed 's|^\./||' > "$tmp/incoming"
+              while IFS= read -r path; do
+                [ -n "$IMAGE" ] || [ "$path" = "$COMPOSE_NAME" ] || continue
+                keep copied "$path"
+              done < "$tmp/incoming"
               cp -a "$INCOMING/." . || fail "Putting the copied files in place failed"
               log "Copied files put in place"
             fi
@@ -352,6 +400,7 @@ jobs:
                   log "Env file $name ($path) is unchanged"; continue
                 fi
                 mkdir -p "$(dirname "$path")"
+                keep moved "$path"
                 mv -f "$tmp/env-$name" "$path"
                 log "Env file $name written to $path"
               done
@@ -362,6 +411,11 @@ jobs:
             # 4. The image pinned, so a plain `docker compose ...` on the
             # server always means this deploy.
             if [ -n "$compose" ]; then
+              # What tells the instances of one project on a server apart: a
+              # suffix that is not one would make a name nobody meant.
+              suffix=$(sed -n 's/^NAME_SUFFIX=//p' .env 2>/dev/null | tail -n 1 | tr -d "\"'\r" | sed 's/ *#.*//; s/ *$//')
+              [ -z "$suffix" ] || printf '%s' "$suffix" | grep -qE '^-[a-z0-9]+$' \
+                || fail "NAME_SUFFIX must be empty or a dash and lower-case letters or digits (-staging)"
               # Another compose file than the default, unless .env chooses.
               if [ "$COMPOSE_NAME" != docker-compose.yml ] && ! grep -qs '^COMPOSE_FILE=' .env; then
                 export COMPOSE_FILE="$COMPOSE_NAME"
@@ -370,14 +424,25 @@ jobs:
                 if ! grep -qsxF "APP_IMAGE=$IMAGE:$IMAGE_TAG" .env; then
                   { [ ! -f .env ] || cat .env; } > "$tmp/env-now"
                   with_app_image "$tmp/env-now" > "$tmp/with-image"
+                  keep moved .env
                   mv -f "$tmp/with-image" .env
                 fi
               elif [ -n "$IMAGE" ]; then
+                keep copied "$COMPOSE_NAME"
                 sed -i "s|^\( *image:\).*|\1 $IMAGE:$IMAGE_TAG|" "$COMPOSE_NAME"
               fi
               docker compose config > "$tmp/config" || fail "The compose files are not valid (docker compose config)"
               [ -z "$IMAGE" ] || grep -qE "^ *image: [\"']?$IMAGE:$IMAGE_TAG[\"']?\$" "$tmp/config" \
                 || fail "No service runs this project's image: write image: \${APP_IMAGE:-<name>:local} in the compose files"
+              # The same name from another folder is another instance: deploying
+              # would take over its containers and volumes.
+              project=$(sed -n 's/^name: *//p' "$tmp/config" | head -n 1 | tr -d "\"'")
+              for id in $(docker ps -aq --filter "label=com.docker.compose.project=$project"); do
+                dir=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$id") || continue
+                [ -n "$dir" ] && [ "$dir" != "$(pwd)" ] && [ "$dir" != "$(pwd -P)" ] || continue
+                [ "$(cd "$dir" 2>/dev/null && pwd -P)" != "$(pwd -P)" ] || continue
+                fail "$project already runs from $dir: set another NAME_SUFFIX (or, if it moved here, run docker compose down there first)"
+              done
             fi
 
             # 5. An env file mounted into a container belongs to the user the
@@ -403,16 +468,43 @@ jobs:
                 [ -n "$name" ] && is_mounted "$path" || continue
                 [ "$uid" -ne 0 ] || continue
                 [ "$(stat -c '%u %a' "$path")" != "$uid ${mode#0}" ] || continue
+                keep owner "$path"
                 { chown "$uid:$(id -g)" "$path" 2>/dev/null && chmod "$mode" "$path"; } \
                   || { sudo -n chown "$uid:$(id -g)" "$path" 2>/dev/null && sudo -n chmod "$mode" "$path"; } \
                   || { echo "$path" > "$tmp/refused"; exit 1; }
               done || fail "$(id -un) cannot give $(cat "$tmp/refused") to uid $uid, the user the container runs as: deploy as root or allow sudo without a password"
             fi
 
-            # 6. Deploy. A container that was not made again still runs on
+            # 6. The new image checks its settings before the running one is
+            # touched: a service labelled `project-hub.check-config: <command>`
+            # runs it once, on its own. What it prints is its own to keep free
+            # of values.
+            if [ -n "$compose" ]; then
+              awk '
+                /^[^ ]/ { top = $1 }
+                top != "services:" { next }
+                /^  [^ ]/ { service = $1; sub(/:$/, "", service); gsub(/["\047]/, "", service) }
+                /^    [^ ]/ { part = $1 }
+                part == "labels:" && /^      ["\047]?project-hub\.check-config["\047]?: / {
+                  sub(/^[^:]*: */, ""); gsub(/["\047]/, ""); print service, $0
+                }' "$tmp/config" > "$tmp/checks"
+              while read -r service check; do
+                [ -n "$check" ] || continue
+                rc=0
+                # Split into words on purpose, but never matched with file names.
+                (set -f; exec timeout 120 docker compose run --rm --no-deps -T "$service" $check </dev/null) || rc=$?
+                [ "$rc" -ne 124 ] || fail "$service did not finish checking its settings in 120 s ($check)"
+                [ "$rc" -eq 0 ] || fail "$service refused its settings"
+                log "$service accepts its settings"
+              done < "$tmp/checks"
+            fi
+
+            # 7. Deploy. From here on a failure leaves the files as they are:
+            # the command may have changed containers already. A container that was not made again still runs on
             # the env file it read when it started: restart the ones whose
             # mounted env file is newer. Then wait until every container is
             # healthy (every 2 s).
+            STARTED=1
             sh -c "$DEPLOY_COMMAND" || fail "The deploy command failed"
             if [ -n "$compose" ] && [ -n "$files" ]; then
               for id in $(docker compose ps -q); do
@@ -446,6 +538,17 @@ jobs:
               done
               docker compose ps
             fi
+            # Data in a volume without a name is lost from sight when its
+            # container is made again: said, not failed.
+            if [ -n "$compose" ]; then
+              for id in $(docker compose ps -q); do
+                docker inspect -f '{{$c := .Name}}{{range .Mounts}}{{if eq .Type "volume"}}{{println .Name $c .Destination}}{{end}}{{end}}' "$id"
+              done > "$tmp/volumes" || true
+              grep -E '^[0-9a-f]{64} ' "$tmp/volumes" | while read -r _ container at; do
+                log "Warning: ${container#/} keeps $at in a volume without a name: mount a named volume or a folder there, or its data is left behind when the container is made again"
+              done || true
+            fi
+            DONE=1
             log "Deployed"
 
       - name: Summary
