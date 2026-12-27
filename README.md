@@ -31,6 +31,12 @@ Workflows of single projects, to copy into a project's own `.github/workflows/`.
 
 - `examples/desktop/release-desktop-apps.yml`: builds a Windows app when a version tag is pushed, and publishes it as a release.
 - `examples/desktop/release-apps.yml`: publishes files as a release, started by hand.
+- `examples/server/deploy-backend-ssh.yml`: builds a Node.js backend and restarts it on a server over SSH (PM2).
+- `examples/server/deploy-frontend-ftp.yml`: builds a frontend and uploads it over FTP.
+- `examples/server/deploy-github-pages.yml`: publishes a static site to GitHub Pages.
+- `examples/server/deploy-to-cloudflare.yml`: deploys to Cloudflare.
+
+New projects deploy through Project Hub with the workflows above, not with the server examples.
 
 ## Scoop
 
