@@ -209,6 +209,7 @@ jobs:
           HEALTH: ${{ inputs.health }}
           HEALTH_TIMEOUT: ${{ inputs.health_timeout_seconds }}
           QUEUE_TIMEOUT: ${{ inputs.queue_timeout_seconds }}
+          KEEP_NEWEST_IMAGE: ${{ vars.KEEP_NEWEST_IMAGE || 'false' }}
         with:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USERNAME }}
@@ -217,7 +218,7 @@ jobs:
           # drone-ssh, the binary the action downloads; pinned like everything else.
           version: 1.8.2
           command_timeout: ${{ inputs.command_timeout }}
-          envs: INCOMING,IMAGE,REGISTRY,IMAGE_TAG,GHCR_USER,GHCR_PAT,DEPLOY_PATH,HUB_URL,HUB_KEY,HUB_DEPLOYMENT,RUN_ID,COMPOSE_NAME,DEPLOY_COMMAND,HEALTH,HEALTH_TIMEOUT,QUEUE_TIMEOUT
+          envs: INCOMING,IMAGE,REGISTRY,IMAGE_TAG,GHCR_USER,GHCR_PAT,DEPLOY_PATH,HUB_URL,HUB_KEY,HUB_DEPLOYMENT,RUN_ID,COMPOSE_NAME,DEPLOY_COMMAND,HEALTH,HEALTH_TIMEOUT,QUEUE_TIMEOUT,KEEP_NEWEST_IMAGE
           script: |
             set -eu
             umask 077
@@ -286,8 +287,12 @@ jobs:
               fi
               if [ "$rc" -eq 0 ] && [ -n "$IMAGE" ]; then
                 running=" $(docker ps --format '{{.Image}}' | sort -u | tr '\n' ' ') "
+                # Newest first, by when each was made. One without a tag has none to deploy by.
+                newest=""
                 for ref in $(docker images "$IMAGE" --format '{{.Repository}}:{{.Tag}}'); do
+                  case "$ref" in *":<none>") ;; *) newest="${newest:-$ref}" ;; esac
                   case "$running" in *" $ref "*) continue ;; esac
+                  if [ "$KEEP_NEWEST_IMAGE" = true ] && [ "$ref" = "$newest" ]; then log "Kept $ref (the newest)"; continue; fi
                   docker rmi "$ref" >/dev/null 2>&1 && log "Removed $ref" || log "Kept $ref (in use)"
                 done
               fi

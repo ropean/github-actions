@@ -26,7 +26,7 @@ A reusable workflow that deploys a built image (or a build run's artifact) to a 
 - Write `image: ${APP_IMAGE:-<name>:local}` on the services that run the project's image: the deploy puts `APP_IMAGE=ghcr.io/<owner>/<repo>:<commit>` into `.env`, so a plain `docker compose up` on the server means this deploy. Any number of compose files (`include:`), and other images (a database) stay as they are
 - Compose files that do not use `APP_IMAGE`: every `image:` line of `compose_file` is set to that image instead
 - `COMPOSE_FILE` in `.env` chooses which compose files run
-- After a successful deploy, this project's older images are removed (`docker rmi`; images still in use are kept)
+- After a successful deploy, this project's older images are removed (`docker rmi`; images still in use are kept, and with the variable `KEEP_NEWEST_IMAGE` set to `true` the one made last too, so deploying it again downloads nothing)
 
 ### ✅ Several Instances of One Image
 
@@ -157,6 +157,7 @@ Project Hub writes these into the project's GitHub environment when the project 
 | `HUB_DEPLOY_KEY`   | Secret   | The project's server deploy key (permissions `read`, `env`, `queue`) |
 | `SSH_DEPLOY_PATH`  | Variable | The deploy folder on the server                                |
 | `HUB_DEPLOY_URL`   | Variable | The project's deploy URL on the hub                            |
+| `KEEP_NEWEST_IMAGE` | Variable | Optional: `true` keeps the project's newest image after a deploy, in use or not |
 
 ## Recommended Settings
 
