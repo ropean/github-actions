@@ -83,6 +83,9 @@ jobs:
         with:
           context: ${{ inputs.context }}
           file: ${{ inputs.dockerfile }}
+          # For a Dockerfile that records which commit it is (ARG GIT_SHA);
+          # one without it ignores it (BuildKit only warns).
+          build-args: GIT_SHA=${{ steps.meta.outputs.tag }}
           load: true
           push: false
           # Only the commit's tag: no :latest, so an image always names its commit.
